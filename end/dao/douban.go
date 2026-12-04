@@ -1,17 +1,21 @@
 package dao
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"ohome/service/dto"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -23,12 +27,16 @@ type DoubanDao struct {
 }
 
 const (
-	doubanBaseURL  = "https://m.douban.com/rexxar/api/v2"
-	hongguoBaseURL = "https://www.hongguostudio.com"
-	lrtsBaseURL    = "https://www.lanrentingshu.com"
+	doubanBaseURL   = "https://m.douban.com/rexxar/api/v2"
+	hongguoBaseURL  = "https://hongguoduanju.com"
+	lrtsBaseURL     = "https://www.lanrentingshu.com"
+	hongguoMaxPages = 5
 )
 
-var hongguoVodIDRegex = regexp.MustCompile(`/voddetail/([^/.]+)\.html`)
+var (
+	hongguoRouterDataAssignRegex = regexp.MustCompile(`_ROUTER_DATA\s*=\s*\{`)
+	hongguoHeatRegex             = regexp.MustCompile(`^([0-9]+(?:\.[0-9]+)?)\s*(亿|万)?`)
+)
 
 func (d *DoubanDao) GetRecentHot(ctx context.Context, subject string, query url.Values) (dto.DoubanRecentHotResp, error) {
 	subject = strings.TrimSpace(subject)
@@ -131,157 +139,463 @@ func applyImageHeaders(req *http.Request) {
 	req.Header.Set("Connection", "keep-alive")
 }
 
+type hongguoRouterPayload struct {
+	LoaderData map[string]json.RawMessage `json:"loaderData"`
+}
+
+type hongguoLoaderEntry struct {
+	Content *hongguoRankContent `json:"content"`
+}
+
+type hongguoRankContent struct {
+	IsSuccess  bool                  `json:"isSuccess"`
+	RankList   []hongguoRankListItem `json:"rankList"`
+	Pagination *hongguoPagination    `json:"pagination"`
+}
+
+type hongguoPagination struct {
+	PageNum    int `json:"pageNum"`
+	TotalPages int `json:"totalPages"`
+}
+
+type hongguoRankListItem struct {
+	ID                string   `json:"id"`
+	SeriesID          string   `json:"seriesId"`
+	Rank              int      `json:"rank"`
+	Title             string   `json:"title"`
+	Cover             string   `json:"cover"`
+	Href              string   `json:"href"`
+	PrimaryMetricText string   `json:"primaryMetricText"`
+	HeatText          string   `json:"heatText"`
+	StatusTags        []string `json:"statusTags"`
+	ScoreText         string   `json:"scoreText"`
+	Tags              []string `json:"tags"`
+	Description       string   `json:"description"`
+	EpisodeCount      int      `json:"episodeCount"`
+	ReservationOnly   bool     `json:"reservationOnly"`
+}
+
 func (d *DoubanDao) GetPlayletRanking(ctx context.Context, rankType string) (dto.DoubanRecentHotResp, error) {
-	path := "/label/rank.html"
-	switch strings.ToLower(strings.TrimSpace(rankType)) {
-	case "month", "rankmonth", "月榜":
-		path = "/label/rankmonth.html"
-	case "week", "rankweek", "周榜":
-		path = "/label/rankweek.html"
-	}
+	return d.getPlayletRankingFromBase(ctx, hongguoBaseURL, rankType)
+}
 
-	fullURL := strings.TrimRight(hongguoBaseURL, "/") + path
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
+func (d *DoubanDao) getPlayletRankingFromBase(ctx context.Context, baseURL, rankType string) (dto.DoubanRecentHotResp, error) {
+	path := resolveHongguoRankPath(rankType)
+	client := &http.Client{Timeout: 15 * time.Second}
+
+	page1Items, totalPages, err := fetchHongguoRankPage(ctx, client, baseURL, path, 1)
 	if err != nil {
 		return dto.DoubanRecentHotResp{}, err
 	}
 
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
-	req.Header.Set("Referer", hongguoBaseURL+"/")
-	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
-
-	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return dto.DoubanRecentHotResp{}, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return dto.DoubanRecentHotResp{}, fmt.Errorf("红果短剧排行榜请求失败: HTTP %d", resp.StatusCode)
+	if totalPages > hongguoMaxPages {
+		totalPages = hongguoMaxPages
 	}
 
-	items, err := ParseHongguoRankHTML(resp.Body)
-	if err != nil {
-		return dto.DoubanRecentHotResp{}, err
+	var extraPages [][]any
+	if len(page1Items) > 0 && totalPages > 1 {
+		extraCount := totalPages - 1
+		extraPages = make([][]any, extraCount)
+		extraErrs := make([]error, extraCount)
+		var wg sync.WaitGroup
+		for p := 2; p <= totalPages; p++ {
+			wg.Add(1)
+			go func(pageNum int) {
+				defer wg.Done()
+				var items []any
+				var fetchErr error
+				for attempt := 0; attempt < 2; attempt++ {
+					if ctx.Err() != nil {
+						fetchErr = ctx.Err()
+						break
+					}
+					items, _, fetchErr = fetchHongguoRankPage(ctx, client, baseURL, path, pageNum)
+					if fetchErr == nil {
+						break
+					}
+				}
+				extraPages[pageNum-2] = items
+				extraErrs[pageNum-2] = fetchErr
+			}(p)
+		}
+		wg.Wait()
+
+		for i := 0; i < extraCount; i++ {
+			if extraErrs[i] != nil || len(extraPages[i]) == 0 {
+				// 保持名次连续，后续分页异常时在首个断点截断
+				extraPages = extraPages[:i]
+				break
+			}
+		}
 	}
+
+	items := mergeHongguoRankPages(page1Items, extraPages)
 
 	return dto.DoubanRecentHotResp{
 		Items: items,
 		Total: len(items),
 		Categories: []dto.DoubanCategory{
-			{Category: "rank", Type: "all", Title: "总榜", Selected: path == "/label/rank.html"},
-			{Category: "rank", Type: "month", Title: "月榜", Selected: path == "/label/rankmonth.html"},
-			{Category: "rank", Type: "week", Title: "周榜", Selected: path == "/label/rankweek.html"},
+			{Category: "rank", Type: "all", Title: "总榜", Selected: path == "/rank/hot-ai-drama"},
+			{Category: "rank", Type: "month", Title: "月榜", Selected: path == "/rank/must-watch-ai-drama"},
+			{Category: "rank", Type: "week", Title: "周榜", Selected: path == "/rank/new-ai-drama"},
 		},
 	}, nil
 }
 
-func ParseHongguoRankHTML(r io.Reader) ([]any, error) {
-	doc, err := goquery.NewDocumentFromReader(r)
-	if err != nil {
-		return nil, err
+func resolveHongguoRankPath(rankType string) string {
+	switch strings.ToLower(strings.TrimSpace(rankType)) {
+	case "month", "rankmonth", "月榜", "must_watch", "must-watch", "必看榜":
+		return "/rank/must-watch-ai-drama"
+	case "week", "rankweek", "周榜", "new", "新剧榜":
+		return "/rank/new-ai-drama"
+	case "search", "hot_search", "hot-search", "热搜榜":
+		return "/rank/hot-search-ai-drama"
+	case "followed", "collect", "收藏榜":
+		return "/rank/followed-ai-drama"
+	case "real", "hot_real", "hot-real", "真人剧", "真人榜":
+		return "/rank/hot-real-drama"
+	case "comic", "hot_comic", "hot-comic", "漫剧", "漫剧榜":
+		return "/rank/hot-comic-drama"
+	case "all_drama", "hot_all", "综合榜", "全部":
+		return "/rank/hot-drama"
+	case "prestige", "口碑榜", "臻果榜":
+		return "/rank/prestige-drama"
+	case "subscribe", "预约榜":
+		return "/rank/subscribe-drama"
+	default:
+		return "/rank/hot-ai-drama"
 	}
-
-	var items []any
-	doc.Find(".hl-rank-list li.hl-list-item").Each(func(idx int, sel *goquery.Selection) {
-		thumb := sel.Find(".hl-item-pic a.hl-item-thumb").First()
-		titleLink := sel.Find(".hl-item-title a").First()
-
-		title := strings.TrimSpace(titleLink.Text())
-		if title == "" {
-			title = strings.TrimSpace(titleLink.AttrOr("title", ""))
-		}
-		if title == "" {
-			title = strings.TrimSpace(thumb.AttrOr("title", ""))
-		}
-		if title == "" {
-			return
-		}
-
-		detailHref := strings.TrimSpace(titleLink.AttrOr("href", ""))
-		if detailHref == "" {
-			detailHref = strings.TrimSpace(thumb.AttrOr("href", ""))
-		}
-		vodID := extractHongguoVodID(detailHref)
-		detailURL := resolveHongguoURL(detailHref)
-
-		coverRaw := strings.TrimSpace(thumb.AttrOr("data-original", ""))
-		if coverRaw == "" {
-			coverRaw = strings.TrimSpace(thumb.AttrOr("src", ""))
-		}
-		coverURL := resolveHongguoURL(coverRaw)
-
-		rankNum := idx + 1
-		if rankText := strings.TrimSpace(sel.Find(".hl-item-num .hl-part-nums").First().Text()); rankText != "" {
-			if parsedRank, err := strconv.Atoi(rankText); err == nil && parsedRank > 0 {
-				rankNum = parsedRank
-			}
-		}
-
-		remarks := strings.TrimSpace(sel.Find(".hl-item-remarks").First().Text())
-		rawActors := strings.TrimSpace(sel.Find(".hl-item-sub").First().Text())
-		actors := cleanHongguoActors(rawActors, title)
-
-		var tags []string
-		sel.Find(".hl-item-div3 .hl-item-datas").First().Find("span, a").Each(func(_ int, tagSel *goquery.Selection) {
-			t := strings.TrimSpace(tagSel.Text())
-			if t == "" || t == "未知" || t == "短剧" {
-				return
-			}
-			tags = append(tags, t)
-		})
-
-		brief := strings.TrimSpace(sel.Find(".hl-item-div4 .hl-item-datas").First().Text())
-
-		hitsText := strings.TrimSpace(sel.Find(".hl-item-div5 .hl-item-hits .hl-part-nums").First().Text())
-		hits := 0
-		if hitsText != "" {
-			if v, err := strconv.Atoi(hitsText); err == nil && v > 0 {
-				hits = v
-			}
-		}
-
-		subtitleParts := make([]string, 0, 3)
-		if len(tags) > 0 {
-			subtitleParts = append(subtitleParts, strings.Join(tags, " / "))
-		}
-		if actors != "" {
-			subtitleParts = append(subtitleParts, actors)
-		}
-		cardSubtitle := strings.Join(subtitleParts, " · ")
-		if cardSubtitle == "" {
-			cardSubtitle = brief
-		}
-
-		item := map[string]any{
-			"id":            vodID,
-			"rank":          rankNum,
-			"title":         title,
-			"card_subtitle": cardSubtitle,
-			"subtitle":      cardSubtitle,
-			"episodes_info": remarks,
-			"remarks":       remarks,
-			"actors":        actors,
-			"brief":         brief,
-			"hits":          hits,
-			"hot":           formatHongguoHot(hits, hitsText),
-			"cover_url":     coverURL,
-			"cover":         coverURL,
-			"url":           detailURL,
-			"pic": map[string]any{
-				"normal": coverURL,
-				"large":  coverURL,
-			},
-		}
-		items = append(items, item)
-	})
-
-	return items, nil
 }
 
-func resolveHongguoURL(raw string) string {
+func fetchHongguoRankPage(ctx context.Context, client *http.Client, baseURL, path string, page int) ([]any, int, error) {
+	trimmedBase := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	fullURL := trimmedBase + path
+	if page > 1 {
+		fullURL += "?page=" + strconv.Itoa(page)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+	req.Header.Set("Referer", trimmedBase+"/")
+	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, 0, fmt.Errorf("红果短剧排行榜请求失败: HTTP %d", resp.StatusCode)
+	}
+
+	return parseHongguoRankPage(resp.Body, trimmedBase)
+}
+
+func ParseHongguoRankHTML(r io.Reader) ([]any, error) {
+	items, _, err := parseHongguoRankPage(r, hongguoBaseURL)
+	return items, err
+}
+
+func parseHongguoRankPage(r io.Reader, baseURL string) ([]any, int, error) {
+	body, err := io.ReadAll(io.LimitReader(r, 8<<20))
+	if err != nil {
+		return nil, 0, err
+	}
+
+	payload, err := decodeHongguoRouterData(body)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	keys := make([]string, 0, len(payload.LoaderData))
+	for k := range payload.LoaderData {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	var content *hongguoRankContent
+	for _, k := range keys {
+		trimmed := bytes.TrimSpace(payload.LoaderData[k])
+		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+			continue
+		}
+		var entry hongguoLoaderEntry
+		if err := json.Unmarshal(trimmed, &entry); err != nil || entry.Content == nil {
+			continue
+		}
+		if len(entry.Content.RankList) > 0 {
+			content = entry.Content
+			break
+		}
+		if content == nil && (entry.Content.Pagination != nil || entry.Content.IsSuccess) {
+			content = entry.Content
+		}
+	}
+	if content == nil {
+		return nil, 0, errors.New("未找到红果短剧榜单数据")
+	}
+	if !content.IsSuccess && len(content.RankList) == 0 {
+		return nil, 0, errors.New("红果短剧排行榜返回失败状态")
+	}
+
+	items := make([]any, 0, len(content.RankList))
+	for idx, it := range content.RankList {
+		item, ok := buildHongguoRankItem(idx, it, baseURL)
+		if !ok {
+			continue
+		}
+		items = append(items, item)
+	}
+
+	totalPages := 1
+	if content.Pagination != nil && content.Pagination.TotalPages > 1 {
+		totalPages = content.Pagination.TotalPages
+	}
+	return items, totalPages, nil
+}
+
+func decodeHongguoRouterData(htmlBytes []byte) (hongguoRouterPayload, error) {
+	matches := hongguoRouterDataAssignRegex.FindAllIndex(htmlBytes, -1)
+	for _, m := range matches {
+		start := m[1] - 1
+		if start < 0 || start >= len(htmlBytes) {
+			continue
+		}
+		var payload hongguoRouterPayload
+		dec := json.NewDecoder(bytes.NewReader(htmlBytes[start:]))
+		if err := dec.Decode(&payload); err == nil && len(payload.LoaderData) > 0 {
+			return payload, nil
+		}
+	}
+
+	doc, err := goquery.NewDocumentFromReader(bytes.NewReader(htmlBytes))
+	if err == nil {
+		scriptText := strings.TrimSpace(doc.Find("#__MODERN_ROUTER_DATA__").First().Text())
+		if scriptText != "" {
+			var payload hongguoRouterPayload
+			if err := json.Unmarshal([]byte(scriptText), &payload); err == nil && len(payload.LoaderData) > 0 {
+				return payload, nil
+			}
+		}
+	}
+
+	return hongguoRouterPayload{}, errors.New("解析红果短剧页面数据失败")
+}
+
+func buildHongguoRankItem(idx int, it hongguoRankListItem, baseURL string) (map[string]any, bool) {
+	title := strings.TrimSpace(it.Title)
+	if title == "" {
+		return nil, false
+	}
+
+	vodID := strings.TrimSpace(it.SeriesID)
+	if vodID == "" {
+		vodID = strings.TrimSpace(it.ID)
+	}
+
+	detailHref := strings.TrimSpace(it.Href)
+	if detailHref == "" && vodID != "" {
+		detailHref = "/detail?series_id=" + url.QueryEscape(vodID)
+	}
+	detailURL := resolveHongguoURL(detailHref, baseURL)
+	coverURL := resolveHongguoURL(it.Cover, baseURL)
+
+	rankNum := it.Rank
+	if rankNum <= 0 {
+		rankNum = idx + 1
+	}
+
+	genres, actors := splitHongguoTags(it.Tags, title)
+	brief := strings.TrimSpace(it.Description)
+	remarks := formatHongguoRemarks(it)
+
+	subtitleParts := make([]string, 0, 2)
+	if len(genres) > 0 {
+		subtitleParts = append(subtitleParts, strings.Join(genres, " / "))
+	}
+	if actors != "" {
+		subtitleParts = append(subtitleParts, actors)
+	}
+	cardSubtitle := strings.Join(subtitleParts, " · ")
+	if cardSubtitle == "" {
+		cardSubtitle = brief
+	}
+
+	rawHot := strings.TrimSpace(it.HeatText)
+	if rawHot == "" {
+		rawHot = strings.TrimSpace(it.PrimaryMetricText)
+	}
+	hits, hotText := parseHongguoHeat(rawHot)
+	if hotText == "" && hits > 0 {
+		hotText = formatHongguoHot(int(hits), "")
+	}
+
+	item := map[string]any{
+		"id":            vodID,
+		"rank":          rankNum,
+		"title":         title,
+		"card_subtitle": cardSubtitle,
+		"subtitle":      cardSubtitle,
+		"episodes_info": remarks,
+		"remarks":       remarks,
+		"actors":        actors,
+		"brief":         brief,
+		"hits":          hits,
+		"hot":           hotText,
+		"cover_url":     coverURL,
+		"cover":         coverURL,
+		"url":           detailURL,
+		"pic": map[string]any{
+			"normal": coverURL,
+			"large":  coverURL,
+		},
+	}
+
+	if score := parseHongguoScore(it.ScoreText); score > 0 {
+		item["rating"] = map[string]any{
+			"value": score,
+		}
+	}
+	return item, true
+}
+
+func mergeHongguoRankPages(firstPage []any, extraPages [][]any) []any {
+	totalCap := len(firstPage)
+	for _, p := range extraPages {
+		totalCap += len(p)
+	}
+	merged := make([]any, 0, totalCap)
+	seen := make(map[string]struct{}, totalCap)
+
+	appendPage := func(pageItems []any) {
+		for _, raw := range pageItems {
+			m, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			key, _ := m["id"].(string)
+			key = strings.TrimSpace(key)
+			if key == "" {
+				key, _ = m["title"].(string)
+				key = strings.TrimSpace(key)
+			}
+			if key != "" {
+				if _, exists := seen[key]; exists {
+					continue
+				}
+				seen[key] = struct{}{}
+			}
+			m["rank"] = len(merged) + 1
+			merged = append(merged, m)
+		}
+	}
+
+	appendPage(firstPage)
+	for _, pageItems := range extraPages {
+		appendPage(pageItems)
+	}
+	return merged
+}
+
+func splitHongguoTags(tags []string, title string) ([]string, string) {
+	var genres []string
+	seenGenres := make(map[string]struct{})
+	var actorParts []string
+
+	for _, rawTag := range tags {
+		tag := strings.TrimSpace(rawTag)
+		if tag == "" || tag == "未知" || tag == "短剧" {
+			continue
+		}
+		if strings.Contains(tag, " · ") {
+			if cleaned := cleanHongguoActors(tag, title); cleaned != "" {
+				actorParts = append(actorParts, cleaned)
+			}
+			continue
+		}
+		if _, exists := seenGenres[tag]; !exists {
+			seenGenres[tag] = struct{}{}
+			genres = append(genres, tag)
+		}
+	}
+
+	return genres, strings.Join(actorParts, " / ")
+}
+
+func formatHongguoRemarks(it hongguoRankListItem) string {
+	if it.EpisodeCount > 0 {
+		return fmt.Sprintf("全%d集", it.EpisodeCount)
+	}
+	if it.ReservationOnly {
+		return "预约中"
+	}
+	var parts []string
+	for _, tag := range it.StatusTags {
+		tag = strings.TrimSpace(tag)
+		if tag != "" {
+			parts = append(parts, tag)
+		}
+	}
+	return strings.Join(parts, " · ")
+}
+
+func parseHongguoHeat(raw string) (int64, string) {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.HasSuffix(s, "分") {
+		return 0, ""
+	}
+	for _, suffix := range []string{"最高热度", "热度", "热搜", "期待", "收藏", "人气"} {
+		s = strings.TrimSuffix(s, suffix)
+	}
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, ""
+	}
+	matches := hongguoHeatRegex.FindStringSubmatch(s)
+	if len(matches) < 2 {
+		return 0, s
+	}
+	val, err := strconv.ParseFloat(matches[1], 64)
+	if err != nil || val <= 0 {
+		return 0, s
+	}
+	unit := ""
+	if len(matches) >= 3 {
+		unit = matches[2]
+	}
+	var hits int64
+	switch unit {
+	case "亿":
+		hits = int64(math.Round(val * 100000000))
+	case "万":
+		hits = int64(math.Round(val * 10000))
+	default:
+		hits = int64(math.Round(val))
+	}
+	return hits, matches[1] + unit
+}
+
+func parseHongguoScore(raw string) float64 {
+	s := strings.TrimSpace(raw)
+	s = strings.TrimSuffix(s, "分")
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil || v <= 0 || v > 10 {
+		return 0
+	}
+	return v
+}
+
+func resolveHongguoURL(raw, baseURL string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return ""
@@ -295,19 +609,12 @@ func resolveHongguoURL(raw string) string {
 	if !strings.HasPrefix(raw, "/") {
 		raw = "/" + raw
 	}
-	return strings.TrimRight(hongguoBaseURL, "/") + raw
-}
-
-func extractHongguoVodID(href string) string {
-	matches := hongguoVodIDRegex.FindStringSubmatch(href)
-	if len(matches) >= 2 {
-		return strings.TrimSpace(matches[1])
-	}
-	return ""
+	return strings.TrimRight(baseURL, "/") + raw
 }
 
 func cleanHongguoActors(raw, title string) string {
 	cleaned := strings.TrimSpace(raw)
+	cleaned = strings.ReplaceAll(cleaned, " · ", "/")
 	cleaned = strings.Trim(cleaned, "/\\|·,， ")
 	if cleaned == "" || cleaned == "未知" || cleaned == "内详" {
 		return ""

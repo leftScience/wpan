@@ -96,7 +96,7 @@ class _HomeRecommendSectionState extends State<HomeRecommendSection> {
 
   Widget _buildPanelHeader(List<_DoubanSectionData> tabs) {
     final sourceLabel = switch (controller.recommendTabIndex.value) {
-      2 => '红果人气榜单',
+      2 => '红果AI短剧榜单',
       3 => '懒人听书榜单',
       _ => '豆瓣实时榜单',
     };
